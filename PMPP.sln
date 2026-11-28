@@ -11,6 +11,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Chapter11_Scan", "Chapter11
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Chapter12_Filter", "Chapter12_Filter\Chapter12_Filter.vcxproj", "{96A9B4A0-BF94-4FF1-AD47-920524382A5D}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Chapter14_Sorting", "Chapter14_Sorting\Chapter14_Sorting.vcxproj", "{6B29B918-FD91-4060-B7FD-C1D0D8B49E3F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -33,6 +35,10 @@ Global
 		{96A9B4A0-BF94-4FF1-AD47-920524382A5D}.Debug|x64.Build.0 = Debug|x64
 		{96A9B4A0-BF94-4FF1-AD47-920524382A5D}.Release|x64.ActiveCfg = Release|x64
 		{96A9B4A0-BF94-4FF1-AD47-920524382A5D}.Release|x64.Build.0 = Release|x64
+		{6B29B918-FD91-4060-B7FD-C1D0D8B49E3F}.Debug|x64.ActiveCfg = Debug|x64
+		{6B29B918-FD91-4060-B7FD-C1D0D8B49E3F}.Debug|x64.Build.0 = Debug|x64
+		{6B29B918-FD91-4060-B7FD-C1D0D8B49E3F}.Release|x64.ActiveCfg = Release|x64
+		{6B29B918-FD91-4060-B7FD-C1D0D8B49E3F}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
