@@ -82,31 +82,34 @@ __global__ void radixCountKernel(const Key* inputs, unsigned int* counts,
         s_counts[tid] = 0;
     }
     */
-	for (int bucketVal = tid; bucketVal < NUM_BUCKETS; bucketVal += blockDim.x)
+	for (int bucketVal = tid; bucketVal < NUM_BUCKETS; bucketVal += BLOCK_SIZE)
 	{
 		s_counts[bucketVal] = 0;
 	}
 
     __syncthreads();
 
-    bool isValid = tileBegin + tid < N;
-    const unsigned int input = isValid ? inputs[tileBegin + tid] : 0;
-
-    // Find which bucket this input belongs to
-    if (isValid)
+	// Find which bucket this input belongs to
+    // Coalesced loading!
+	const int bitmask = (NUM_BUCKETS - 1); // 0b11...1 form
+    for (int i = tid ; i < TILE_SIZE; i += BLOCK_SIZE)
     {
-        const int bitmask = (NUM_BUCKETS - 1); // 0b11...1 form
-        const int inputBitMasked = (input >> bitOffset) & bitmask;
+        int inputIdx = tileBegin + i;
+        if (inputIdx >= N)
+        {
+            break;
+        }
+        const int inputBitMasked = (inputs[inputIdx] >> bitOffset) & bitmask;
         cuda::atomic_ref<unsigned int, cuda::thread_scope_block> s_counts_inputBitMasked_ref(s_counts[inputBitMasked]);
         s_counts_inputBitMasked_ref.fetch_add(1, cuda::memory_order_relaxed);
     }
     __syncthreads();
 
-    for (int bucketVal = tid; bucketVal < NUM_BUCKETS; bucketVal += blockDim.x)
+    for (int bucketVal = tid; bucketVal < NUM_BUCKETS; bucketVal += BLOCK_SIZE)
     {
         int countsArrayIdx = numBlocks * bucketVal + block;
         // counts[countsArrayIdx] += s_counts[bucketVal];
-        counts[countsArrayIdx] = s_counts[bucketVal]; // Accumulating is wrong!!! Cause each slot has it's own dedicated one for each bucket & block combo
+        counts[countsArrayIdx] = s_counts[bucketVal]; // Accumulating (+=) is wrong!!! Cause each slot has it's own dedicated one for each bucket & block combo
     }
 }
 
@@ -206,10 +209,10 @@ __global__ void radixScatterE2(const Key* inputs, Key* output,
         int numValidEntries = min(BLOCK_SIZE, N - tileBegin);
 
         // This time, need to do it 1 bit at a time!
-        for (int i = 0; i < RADIX_BITS; i++)
+        for (int perDigitIter = 0; perDigitIter < RADIX_BITS; perDigitIter++)
         {
             int inputFromSharedMemory = s_keys[tid];
-            int bitMasked = (inputFromSharedMemory >> (bitOffset + i)) & 0b1;
+            int bitMasked = (inputFromSharedMemory >> (bitOffset + perDigitIter)) & 0b1;
             using BlockScan = cub::BlockScan<int, BLOCK_SIZE>;
             __shared__ BlockScan::TempStorage scanStorage;
 
@@ -271,7 +274,7 @@ __global__ void radixScatterE2(const Key* inputs, Key* output,
 // Keep global accesses coalesced AND preserve the original order of keys
 // inside the tile, even if your register layout is not in input order.
 template<int RADIX_BITS, int ITEMS_PER_THREAD>
-__global__ void radixScatterE3(const Key* input, Key* output,
+__global__ void radixScatterE3(const Key* inputs, Key* output,
     const unsigned int* counts,
     const unsigned int* offsets,
     int N, int bitOffset, int numBlocks) {
@@ -290,6 +293,124 @@ __global__ void radixScatterE3(const Key* input, Key* output,
     // - Handle incomplete tiles without emitting padding.
     // Consider how you will scan multiple items per thread while preserving
     // logical input order. You may reuse CUB BlockScan or your own scan.
+
+    // Coalesced load
+    for (int i = tid; i < TILE_SIZE; i += BLOCK_SIZE)
+    {
+        int inputsIdx = tileBegin + i;
+        s_keys[i] = (inputsIdx < N) ? inputs[inputsIdx] : 0;
+    }
+	__syncthreads();
+
+	// We need this to check if the thread and it's coarsened range is covering the data elements
+	// Each thread covers ITEMS_PER_THREAD sequential data elements
+	int isThreadCoveringValidRange[ITEMS_PER_THREAD] = { 0 };
+    for (int i = 0; i < ITEMS_PER_THREAD; i++)
+    {
+        int inputsIdx = tileBegin + ITEMS_PER_THREAD * tid + i;
+        isThreadCoveringValidRange[i] = (inputsIdx < N) ? 1 : 0;
+    }
+
+	// 1. Sorting in the shared memory level (1 bit at a time!)
+	const int bitMask = NUM_BUCKETS - 1;
+	__shared__ int localBucketStartOffsets[NUM_BUCKETS]; // This has to be shared due to how I assign it later
+	{
+		int numValidEntries = min(TILE_SIZE, N - tileBegin);
+
+		// This time, need to do it 1 bit at a time!
+		for (int perDigitIter = 0; perDigitIter < RADIX_BITS; perDigitIter++)
+		{
+            int inputsFromSharedMem[ITEMS_PER_THREAD];
+            int bits[ITEMS_PER_THREAD];
+            int prefixOnes[ITEMS_PER_THREAD];
+            int totalOnesInTile;
+
+            // Each thread is in charge of neighboring elements. Makes things WAY easier
+            for (int i = 0; i < ITEMS_PER_THREAD; i++)
+            {
+                inputsFromSharedMem[i] = s_keys[ITEMS_PER_THREAD * tid + i];
+                bits[i] = (inputsFromSharedMem[i] >> (bitOffset + perDigitIter)) & 0b1;
+            }
+			using BlockScan = cub::BlockScan<int, BLOCK_SIZE>;
+			__shared__ BlockScan::TempStorage scanStorage;
+			BlockScan(scanStorage).ExclusiveSum(bits, prefixOnes, totalOnesInTile);
+
+			__syncthreads();
+
+			int localOneBucketStartOffset = numValidEntries - totalOnesInTile;
+			for (int i = 0; i < ITEMS_PER_THREAD; i++)
+			{
+                if (!isThreadCoveringValidRange[i]) // Don't do anything if you're not a valid data range
+                {
+                    break;
+                }
+				int localOffset = (bits[i] == 0b1) ? localOneBucketStartOffset + prefixOnes[i] : ((tid * ITEMS_PER_THREAD + i) - prefixOnes[i]);
+				s_keys[localOffset] = inputsFromSharedMem[i];
+			}
+			__syncthreads();
+		}
+
+		// Initialize localBucketStartOffsets. Beware of cases where bucket 00, 01 doesn't exist for example.
+        // This time, have to compare within the assigned elements of a thread & between thread boundaries
+        for (int i = 0; i < ITEMS_PER_THREAD; i++)
+        {
+            if (!isThreadCoveringValidRange[i])
+            {
+                break;
+            }
+            int currentElementOffset = ITEMS_PER_THREAD * tid + i;
+            int currentElementMasked = (s_keys[currentElementOffset] >> bitOffset) & bitMask;
+            if (tid > 0 || i > 0) // Since this is comparing the current element to the previous one, it has to be tid > 0 or i > 0
+            {
+                int prevElementMasked = (s_keys[currentElementOffset - 1] >> bitOffset) & bitMask;
+                if (prevElementMasked != currentElementMasked)
+                {
+                    localBucketStartOffsets[currentElementMasked] = currentElementOffset;
+                }
+            }
+        }
+		if (tid == 0)
+		{
+			 int currentBitMasked = (s_keys[0] >> bitOffset) & bitMask;
+			 localBucketStartOffsets[currentBitMasked] = 0; // You CANT do localxxx[0] = 0
+		}
+
+		__syncthreads();
+	}
+
+	// 3. Cooperatively write the local zero and one buckets to their global
+	//    destinations, using counts and offsets. Neighboring lanes should
+	//    write neighboring addresses within each bucket.
+
+    // Make sure the writes a coalesced!!!  So below is correct logically but not a coalesced write
+    // Defeats the whole purpose of the sorting in shared memory if not
+    for (int i = tid; i < TILE_SIZE; i += BLOCK_SIZE)
+    {
+        if (tileBegin + i >= N)
+        {
+            break;
+        }
+        int keyToWrite = s_keys[i];
+        int newBitMasked = (keyToWrite >> bitOffset) & bitMask;
+        int globalOffset = offsets[numBlocks * newBitMasked + block];
+        int localOffset = i - localBucketStartOffsets[newBitMasked];
+        output[globalOffset + localOffset] = keyToWrite;
+    }
+
+    /* // Not wrong but defeats the purpose : uncoalesced.
+    for (int i = 0; i < ITEMS_PER_THREAD; i++)
+    {
+        if (!isThreadCoveringValidRange[i])
+        {
+            break;
+        }
+        int keyToWrite = s_keys[ITEMS_PER_THREAD * tid + i];
+		int newBitMasked = (keyToWrite >> bitOffset) & bitMask;
+		int globalOffset = offsets[numBlocks * newBitMasked + block];
+		int localOffset = tid * ITEMS_PER_THREAD + i - localBucketStartOffsets[newBitMasked];
+		output[globalOffset + localOffset] = keyToWrite;
+    }
+    */
 }
 
 // ============================================================================
