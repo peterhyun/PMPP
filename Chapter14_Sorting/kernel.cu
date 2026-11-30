@@ -92,16 +92,31 @@ __global__ void radixCountKernel(const Key* inputs, unsigned int* counts,
 	// Find which bucket this input belongs to
     // Coalesced loading!
 	const int bitmask = (NUM_BUCKETS - 1); // 0b11...1 form
+    unsigned int activeMask = 0xffffffff;
     for (int i = tid ; i < TILE_SIZE; i += BLOCK_SIZE)
     {
         int inputIdx = tileBegin + i;
-        if (inputIdx >= N)
+        bool isValid = inputIdx < N;
+        activeMask = __ballot_sync(activeMask, isValid);
+
+        if (!isValid)
         {
             break;
-        }
-        const int inputBitMasked = (inputs[inputIdx] >> bitOffset) & bitmask;
+		}
+		const int inputBitMasked = (inputs[inputIdx] >> bitOffset) & bitmask;
+        /* // Correct, but let's optimize it with warp aggregation!
         cuda::atomic_ref<unsigned int, cuda::thread_scope_block> s_counts_inputBitMasked_ref(s_counts[inputBitMasked]);
         s_counts_inputBitMasked_ref.fetch_add(1, cuda::memory_order_relaxed);
+        */
+        unsigned int matches = __match_any_sync(activeMask, inputBitMasked);
+        int leader = __ffs(matches) - 1;
+        int count = __popc(matches);
+
+        // Each leader of the warp does the warp-aggregate atomic update
+        if (tid % 32 == leader)
+        {
+            atomicAdd(&s_counts[inputBitMasked], count);
+        }
     }
     __syncthreads();
 
