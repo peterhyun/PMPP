@@ -1,0 +1,308 @@
+﻿// PMPP Chapter 15 exercises 1-3 — original practice scaffold based on Figs. 15.2-15.10.
+// nvcc -std=c++17 -O3 -arch=sm_86 pmpp_ch15_exercises.cu -o pmpp_ch15
+// ./pmpp_ch15 baseline | ex1 | ex2 | ex12 | ex3
+// ex1/ex2 begin with scalar fallbacks. ex3 intentionally fails until TODOs are filled.
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+constexpr int bM = 128, bN = 128, bK = 8;
+constexpr int tM = 8, tN = 8;
+constexpr int NUM_THREADS_PER_BLOCK = 256;
+constexpr int WARP_SIZE = 32;
+static_assert((bM / tM)* (bN / tN) == NUM_THREADS_PER_BLOCK, "Tile mismatch");
+
+#define CUDA_CHECK(call) do { cudaError_t err = (call); \
+    if (err != cudaSuccess) { std::fprintf(stderr, "%s:%d: %s\n", \
+    __FILE__, __LINE__, cudaGetErrorString(err)); std::exit(EXIT_FAILURE); } \
+} while (0)
+
+__device__ __forceinline__ bool aligned16(const void* p) {
+	return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0;
+}
+
+// Fig. 15.5: scalar global -> shared load. lda/ldas are strides in floats.
+// H/W are logical tile dimensions, maxRow/maxCol are remaining valid extents.
+template<int H, int W>
+__device__ __forceinline__ void loadTileScalar(
+	const float* T, int lda, int maxRow, int maxCol, float* T_s, int ldas) {
+	static_assert(NUM_THREADS_PER_BLOCK % W == 0, "Use whole rows");
+	constexpr int rowsPerSubTile = NUM_THREADS_PER_BLOCK / W;
+	constexpr int numSubTiles = (H + rowsPerSubTile - 1) / rowsPerSubTile;
+#pragma unroll
+	for (int s = 0; s < numSubTiles; ++s) {
+		int row = s * rowsPerSubTile + threadIdx.x / W;
+		int col = threadIdx.x % W;
+		if (row < H) {
+			T_s[row * ldas + col] = (row < maxRow && col < maxCol)
+				? T[row * lda + col] : 0.0f;
+		}
+	}
+}
+
+// EXERCISE 1 — replace the scalar fallback with float4 loads.
+// Map threads to four-float chunks, not individual floats.
+// Preserve zero fill for out-of-bounds elements; support unaligned rows.
+// Hint: even with a cudaMalloc-aligned allocation, a row start may be unaligned.
+// Check both pointers if you choose a float4 shared-memory store too.
+template<int H, int W>
+__device__ __forceinline__ void loadTileVector(
+	const float* T, int lda, int maxRow, int maxCol, float* T_s, int ldas) {
+	static_assert(W % 4 == 0, "Vector chunks must fit the logical row");
+	// TODO 1a: determine vector chunks per row and per tile.
+	// TODO 1b: assign chunks to threads and iterate over remaining chunks.
+	// TODO 1c: for fully valid aligned chunks, load one float4 from global.
+	// TODO 1d: unpack into shared memory (or aligned vector store).
+	// TODO 1e: handle partial/unaligned chunks with guarded scalar accesses.
+	loadTileScalar<H, W>(T, lda, maxRow, maxCol, T_s, ldas); // REMOVE
+}
+
+// Fig. 15.4: output accumulators start at zero.
+template<int R, int C>
+__device__ __forceinline__ void clear(float(&out)[R][C]) {
+#pragma unroll
+	for (int r = 0; r < R; ++r) {
+#pragma unroll
+		for (int c = 0; c < C; ++c)
+			out[r][c] = 0.0f;
+	}
+}
+
+// Fig. 15.9: register-tiled input strips; one outer product per k.
+__device__ __forceinline__ void mm(const float* a, int lda,
+	const float* b, int ldb,
+	float(&c)[tM][tN]) {
+#pragma unroll
+	for (int k = 0; k < bK; ++k) {
+		float a_r[tM], b_r[tN];
+#pragma unroll
+		for (int r = 0; r < tM; ++r) 
+			a_r[r] = a[r * lda + k];
+#pragma unroll
+		for (int col = 0; col < tN; ++col)
+			b_r[col] = b[k * ldb + col];
+#pragma unroll
+		for (int r = 0; r < tM; ++r) {
+#pragma unroll
+			for (int col = 0; col < tN; ++col) {
+				c[r][col] += a_r[r] * b_r[col];
+			}
+		}
+	}
+}
+
+// Fig. 15.7: register -> global store. Base pointer must be valid.
+template<int R, int C>
+__device__ __forceinline__ void writeTileScalar(
+	float* dst, int ldc, int maxRow, int maxCol, const float(&c)[R][C]) {
+#pragma unroll
+	for (int r = 0; r < R; ++r) {
+#pragma unroll
+		for (int col = 0; col < C; ++col) {
+			if (r < maxRow && col < maxCol) 
+				dst[r * ldc + col] = c[r][col];
+		}
+	}
+}
+
+// EXERCISE 2 — replace scalar fallback with float4 stores.
+// Works for both an 8x8 tile and the 4x4 physical subtiles of Exercise 3.
+template<int R, int C>
+__device__ __forceinline__ void writeTileVector(
+	float* dst, int ldc, int maxRow, int maxCol, const float(&c)[R][C]) {
+	static_assert(C % 4 == 0, "Vector store requires whole logical chunks");
+	// TODO 2a: keep row/chunk loops at compile-time bounds; unroll them.
+	// TODO 2b: construct float4 from four output accumulators.
+	// TODO 2c: store it when all four outputs are valid and address is aligned.
+	// TODO 2d: otherwise store only the valid elements individually.
+	writeTileScalar(dst, ldc, maxRow, maxCol, c); // REMOVE
+}
+
+// Fig. 15.3: baseline block tile; input load and output store selectable.
+template<bool VectorLoad, bool VectorStore>
+__global__ void mm_tiled_kernel(const float* A, const float* B, float* C,
+	int M, int N, int K) {
+	const int bRow = blockIdx.y * bM, bCol = blockIdx.x * bN;
+	constexpr int tilesPerBlockX = bN / tN;
+	const int ty = threadIdx.x / tilesPerBlockX;
+	const int tx = threadIdx.x % tilesPerBlockX;
+	const int tRow = ty * tM, tCol = tx * tN;
+	float C_r[tM][tN];
+	clear(C_r);
+	__shared__ __align__(16) float A_s[bM][bK];
+	__shared__ __align__(16) float B_s[bK][bN];
+	for (int tile = 0; tile < (K + bK - 1) / bK; ++tile) {
+		const int k0 = tile * bK;
+		if constexpr (VectorLoad) {
+			loadTileVector<bM, bK>(&A[bRow * K + k0], K, M - bRow, K - k0, &A_s[0][0], bK);
+			loadTileVector<bK, bN>(&B[k0 * N + bCol], N, K - k0, N - bCol, &B_s[0][0], bN);
+		}
+		else {
+			loadTileScalar<bM, bK>(&A[bRow * K + k0], K, M - bRow, K - k0, &A_s[0][0], bK);
+			loadTileScalar<bK, bN>(&B[k0 * N + bCol], N, K - k0, N - bCol, &B_s[0][0], bN);
+		}
+		__syncthreads();
+		mm(&A_s[tRow][0], bK, &B_s[0][tCol], bN, C_r);
+		__syncthreads();
+	}
+	const int row = bRow + tRow, col = bCol + tCol;
+	if (row < M && col < N) {
+		float* dst = &C[row * N + col];
+		if constexpr (VectorStore)
+			writeTileVector(dst, N, M - row, N - col, C_r);
+		else
+			writeTileScalar(dst, N, M - row, N - col, C_r);
+	}
+}
+
+// EXERCISE 3 — Fig. 15.10: 8 warps in a 2x4 arrangement;
+// each warp has 32 lanes arranged in 8x4, owns a 64x32 output tile,
+// and each lane owns four 4x4 physical subtiles (64 outputs total).
+constexpr int WARPS_Y = 2, WARPS_X = 4;
+constexpr int wM = bM / WARPS_Y, wN = bN / WARPS_X;
+constexpr int LANES_Y = 8, LANES_X = 4;
+constexpr int sM = 4, sN = 4;
+constexpr int qM = wM / 2, qN = wN / 2;
+static_assert(WARPS_Y* WARPS_X* WARP_SIZE == NUM_THREADS_PER_BLOCK, "Warp layout");
+static_assert(LANES_Y* LANES_X == WARP_SIZE, "Lane layout");
+static_assert(LANES_Y* sM == qM && LANES_X * sN == qN, "Quadrant layout");
+
+struct ThreadTile {
+	int row[2]; // block-relative row base in top and bottom quadrants
+	int col[2]; // block-relative col base in left and right quadrants
+};
+
+__device__ __forceinline__ ThreadTile mapThreadToSubTiles() {
+	int warpId = threadIdx.x / WARP_SIZE;
+	int laneId = threadIdx.x % WARP_SIZE;
+	// TODO 3a: map warpId to (warpY,warpX), laneId to (laneY,laneX).
+	// TODO 3b: calculate the warp origin and the two row/col bases.
+	// Each combination of a row base and col base identifies one 4x4 tile.
+	(void)warpId; (void)laneId;
+	return { {0,0}, {0,0} }; // PLACEHOLDER — replace before enabling stores
+}
+
+// Retain the 8-element logical A/B strips by concatenating two 4-element strips.
+// Keep output indexed as [quadrantY][quadrantX][localRow][localCol].
+__device__ __forceinline__ void mmWarp(
+	const float* A_s, int lda, const float* B_s, int ldb,
+	const ThreadTile& t, float(&C_r)[2][2][sM][sN]) {
+#pragma unroll
+	for (int k = 0; k < bK; ++k) {
+		float a_r[2][sM], b_r[2][sN];
+		// TODO 3c: load two A strips from the two row bases into a_r.
+		// TODO 3d: load two B strips from the two col bases into b_r.
+		// TODO 3e: use all four combinations of strips to update C_r.
+		// Unroll fixed-size loops so the arrays can be placed in registers.
+	}
+}
+
+__device__ __forceinline__ void writeWarpTile(
+	float* C, int M, int N, int bRow, int bCol,
+	const ThreadTile& t, const float(&C_r)[2][2][sM][sN]) {
+	// TODO 3f: iterate over all four subtiles (unrolled).
+	// TODO 3g: compute global row/col origin; check origin is in bounds.
+	// TODO 3h: call writeTileVector for that 4x4 subtile and remaining extents.
+	// IMPORTANT: do not enable stores until mapThreadToSubTiles is correct;
+	// the placeholder mapping would create overlapping writes.
+}
+
+__global__ void mm_warp_kernel(const float* A, const float* B, float* C,
+	int M, int N, int K) {
+	int bRow = blockIdx.y * bM, bCol = blockIdx.x * bN;
+	ThreadTile t = mapThreadToSubTiles();
+	float C_r[2][2][sM][sN];
+#pragma unroll
+	for (int qy = 0; qy < 2; ++qy) {
+#pragma unroll
+		for (int qx = 0; qx < 2; ++qx) clear(C_r[qy][qx]);
+	}
+	__shared__ __align__(16) float A_s[bM][bK];
+	__shared__ __align__(16) float B_s[bK][bN];
+	for (int tile = 0; tile < (K + bK - 1) / bK; ++tile) {
+		int k0 = tile * bK;
+		loadTileVector<bM, bK>(&A[bRow * K + k0], K, M - bRow, K - k0, &A_s[0][0], bK);
+		loadTileVector<bK, bN>(&B[k0 * N + bCol], N, K - k0, N - bCol, &B_s[0][0], bN);
+		__syncthreads();
+		mmWarp(&A_s[0][0], bK, &B_s[0][0], bN, t, C_r);
+		__syncthreads();
+	}
+	writeWarpTile(C, M, N, bRow, bCol, t, C_r);
+}
+
+// ---------------- Host-side test / timing harness (provided) ----------------
+enum class Mode { Baseline, Ex1, Ex2, Ex12, Ex3 };
+void launch(Mode mode, const float* A, const float* B, float* C, int M, int N, int K) {
+	dim3 grid((N + bN - 1) / bN, (M + bM - 1) / bM);
+	switch (mode) {
+	case Mode::Baseline: mm_tiled_kernel<false, false> << <grid, NUM_THREADS_PER_BLOCK >> > (A, B, C, M, N, K); break;
+	case Mode::Ex1: mm_tiled_kernel<true, false> << <grid, NUM_THREADS_PER_BLOCK >> > (A, B, C, M, N, K); break;
+	case Mode::Ex2: mm_tiled_kernel<false, true> << <grid, NUM_THREADS_PER_BLOCK >> > (A, B, C, M, N, K); break;
+	case Mode::Ex12: mm_tiled_kernel<true, true> << <grid, NUM_THREADS_PER_BLOCK >> > (A, B, C, M, N, K); break;
+	case Mode::Ex3: mm_warp_kernel << <grid, NUM_THREADS_PER_BLOCK >> > (A, B, C, M, N, K); break;
+	}
+	CUDA_CHECK(cudaGetLastError());
+}
+
+bool test(Mode mode, int M, int N, int K) {
+	std::vector<float> A(M * K), B(K * N), C(M * N), ref(M * N);
+	// Deterministic signed nonzero-pattern data (binary fractions).
+	for (size_t i = 0; i < A.size(); ++i) A[i] = float(int((i * 17 + 3) % 31) - 15) / 16;
+	for (size_t i = 0; i < B.size(); ++i) B[i] = float(int((i * 13 + 7) % 29) - 14) / 16;
+	for (int r = 0; r < M; ++r) for (int c = 0; c < N; ++c) {
+		float v = 0; for (int k = 0; k < K; ++k) v += A[r * K + k] * B[k * N + c];
+		ref[r * N + c] = v;
+	}
+	float* dA = nullptr, * dB = nullptr, * dC = nullptr;
+	CUDA_CHECK(cudaMalloc(&dA, A.size() * sizeof(float)));
+	CUDA_CHECK(cudaMalloc(&dB, B.size() * sizeof(float)));
+	CUDA_CHECK(cudaMalloc(&dC, C.size() * sizeof(float)));
+	CUDA_CHECK(cudaMemcpy(dA, A.data(), A.size() * sizeof(float), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemcpy(dB, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice));
+	CUDA_CHECK(cudaMemset(dC, 0xff, C.size() * sizeof(float))); // NaN sentinel for unwritten outputs
+	launch(mode, dA, dB, dC, M, N, K);
+	CUDA_CHECK(cudaMemcpy(C.data(), dC, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+	int errors = 0;
+	for (size_t i = 0; i < C.size(); ++i) {
+		if (!std::isfinite(C[i]) || std::abs(C[i] - ref[i]) > 1e-4f * (1 + std::abs(ref[i]))) {
+			if (errors < 3) std::printf("  mismatch (%zu,%zu): GPU=%g CPU=%g\n", i / N, i % N, C[i], ref[i]);
+			++errors;
+		}
+	}
+	std::printf("M=%d N=%d K=%d: %s (%d errors)\n", M, N, K, errors ? "FAIL" : "PASS", errors);
+	if (!errors) {
+		cudaEvent_t start, stop;
+		CUDA_CHECK(cudaEventCreate(&start)); CUDA_CHECK(cudaEventCreate(&stop));
+		constexpr int repetitions = 20;
+		CUDA_CHECK(cudaEventRecord(start));
+		for (int i = 0; i < repetitions; ++i) launch(mode, dA, dB, dC, M, N, K);
+		CUDA_CHECK(cudaEventRecord(stop)); CUDA_CHECK(cudaEventSynchronize(stop));
+		float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+		std::printf("  Average kernel time: %.4f ms (small test; not a throughput benchmark)\n", ms / repetitions);
+		CUDA_CHECK(cudaEventDestroy(start)); CUDA_CHECK(cudaEventDestroy(stop));
+	}
+	CUDA_CHECK(cudaFree(dA)); CUDA_CHECK(cudaFree(dB)); CUDA_CHECK(cudaFree(dC));
+	return errors == 0;
+}
+
+int main(int argc, char** argv) {
+	const char* name = argc > 1 ? argv[1] : "baseline";
+	Mode mode;
+	if (!std::strcmp(name, "baseline")) mode = Mode::Baseline;
+	else if (!std::strcmp(name, "ex1")) mode = Mode::Ex1;
+	else if (!std::strcmp(name, "ex2")) mode = Mode::Ex2;
+	else if (!std::strcmp(name, "ex12")) mode = Mode::Ex12;
+	else if (!std::strcmp(name, "ex3")) mode = Mode::Ex3;
+	else { std::fprintf(stderr, "Usage: %s [baseline|ex1|ex2|ex12|ex3]\n", argv[0]); return 1; }
+	bool ok = true;
+	ok = test(mode, 128, 128, 8) && ok;       // exactly one block and one K tile
+	ok = test(mode, 256, 256, 256) && ok;     // aligned, multiple blocks and K tiles
+	ok = test(mode, 259, 253, 19) && ok;      // ragged tiles and unaligned row strides
+	ok = test(mode, 3, 5, 1) && ok;          // tiny input; partial vectors and tiles
+	return ok ? 0 : 1;
+}
