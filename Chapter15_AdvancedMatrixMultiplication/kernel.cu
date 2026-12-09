@@ -59,7 +59,55 @@ __device__ __forceinline__ void loadTileVector(
 	// TODO 1c: for fully valid aligned chunks, load one float4 from global.
 	// TODO 1d: unpack into shared memory (or aligned vector store).
 	// TODO 1e: handle partial/unaligned chunks with guarded scalar accesses.
-	loadTileScalar<H, W>(T, lda, maxRow, maxCol, T_s, ldas); // REMOVE
+
+	// How many vector chunks per row and per tile?
+	// Per row: W / 4 chunks, Per tile: (W / 4) * H chunks
+	constexpr int chunksPerRow = W / 4;
+	constexpr int chunksPerTile = H * chunksPerRow;
+
+	constexpr int numSubtiles = (chunksPerTile + NUM_THREADS_PER_BLOCK - 1) / NUM_THREADS_PER_BLOCK;
+	for (int subtile = 0; subtile < numSubtiles; subtile++)
+		/*
+		* Another simpler alternative: Block-stride indexing
+		* for (int chunkIdx1D = threadIdx.x; ; chunkIdx1D < chunksPerTile; chunkIdx1D += blockDim.x)
+		*/
+	{
+		int chunkIdx1D = subtile * NUM_THREADS_PER_BLOCK + threadIdx.x;
+		if (chunkIdx1D >= chunksPerTile)
+			break;
+
+		int row = chunkIdx1D / chunksPerRow;
+		int col = (chunkIdx1D % chunksPerRow) * 4;
+		float* dst = T_s + row * ldas + col;
+		if (row < maxRow && (col + 3) < maxCol)
+		{
+			// Need to construct the ptr chunkStart AFTER the check above, otherwise it might be C++ UB if it's an area outside valid memory range
+			const float* chunkStart = T + (row * lda + col);
+			if (aligned16(chunkStart))
+			{
+				float4 val = *reinterpret_cast<const float4*>(chunkStart);
+				if (aligned16(dst))
+				{
+					*reinterpret_cast<float4*>(dst) = val;
+				}
+				else
+				{
+					dst[0] = val.x;
+					dst[1] = val.y;
+					dst[2] = val.z;
+					dst[3] = val.w;
+				}
+				continue;
+			}
+		}
+
+		// Scalar fallback
+#pragma unroll
+		for (int i = 0; i < 4; i++)
+		{
+			dst[i] = (row < maxRow && col + i < maxCol) ? T[row * lda + col + i] : 0.0f;
+		}
+	} // subtile for loop iteration
 }
 
 // Fig. 15.4: output accumulators start at zero.
