@@ -65,17 +65,20 @@ __device__ __forceinline__ void loadTileVector(
 	constexpr int chunksPerRow = W / 4;
 	constexpr int chunksPerTile = H * chunksPerRow;
 
+	// A subtile <- What each thread loads within a tile
 	constexpr int numSubtiles = (chunksPerTile + NUM_THREADS_PER_BLOCK - 1) / NUM_THREADS_PER_BLOCK;
-	for (int subtile = 0; subtile < numSubtiles; subtile++)
+	for (int subtileIdx = 0; subtileIdx < numSubtiles; subtileIdx++)
 		/*
 		* Another simpler alternative: Block-stride indexing
 		* for (int chunkIdx1D = threadIdx.x; ; chunkIdx1D < chunksPerTile; chunkIdx1D += blockDim.x)
 		*/
 	{
-		int chunkIdx1D = subtile * NUM_THREADS_PER_BLOCK + threadIdx.x;
+		// Assign chunk 1D idx to each thread
+		int chunkIdx1D = subtileIdx * NUM_THREADS_PER_BLOCK + threadIdx.x;
 		if (chunkIdx1D >= chunksPerTile)
 			break;
 
+		// Now we use the chunk Idx 1D to find the row and col to load from
 		int row = chunkIdx1D / chunksPerRow;
 		int col = (chunkIdx1D % chunksPerRow) * 4;
 		float* dst = T_s + row * ldas + col;
@@ -117,7 +120,9 @@ __device__ __forceinline__ void clear(float(&out)[R][C]) {
 	for (int r = 0; r < R; ++r) {
 #pragma unroll
 		for (int c = 0; c < C; ++c)
+		{
 			out[r][c] = 0.0f;
+		}
 	}
 }
 
@@ -129,11 +134,15 @@ __device__ __forceinline__ void mm(const float* a, int lda,
 	for (int k = 0; k < bK; ++k) {
 		float a_r[tM], b_r[tN];
 #pragma unroll
-		for (int r = 0; r < tM; ++r) 
+		for (int r = 0; r < tM; ++r)
+		{
 			a_r[r] = a[r * lda + k];
+		}
 #pragma unroll
 		for (int col = 0; col < tN; ++col)
+		{
 			b_r[col] = b[k * ldb + col];
+		}
 #pragma unroll
 		for (int r = 0; r < tM; ++r) {
 #pragma unroll
@@ -152,8 +161,10 @@ __device__ __forceinline__ void writeTileScalar(
 	for (int r = 0; r < R; ++r) {
 #pragma unroll
 		for (int col = 0; col < C; ++col) {
-			if (r < maxRow && col < maxCol) 
+			if (r < maxRow && col < maxCol)
+			{
 				dst[r * ldc + col] = c[r][col];
+			}
 		}
 	}
 }
@@ -168,7 +179,42 @@ __device__ __forceinline__ void writeTileVector(
 	// TODO 2b: construct float4 from four output accumulators.
 	// TODO 2c: store it when all four outputs are valid and address is aligned.
 	// TODO 2d: otherwise store only the valid elements individually.
-	writeTileScalar(dst, ldc, maxRow, maxCol, c); // REMOVE
+
+	// This is called for a SINGLE thread. Writing a subtile within a tile
+#pragma unroll
+	for (int r = 0; r < R; r++)
+	{
+#pragma unroll
+		for (int rowChunkIdx = 0; 4 * rowChunkIdx < C; rowChunkIdx++)
+		{
+			int col = 4 * rowChunkIdx;
+			if (r < maxRow && col + 3 < maxCol)
+			{
+				float* dstAddress = dst + r * ldc + col;
+				if (aligned16(dstAddress))
+				{
+					// Do the vector store
+
+					// WRONG -> We didn't check the source's alignment, and we don't need to, we want a vectorized store instead of vectorized load
+					// Also, since trying to retrieve an address on c[r][col] may cause the accumulated result (c) get stored in local memory, instead of registers
+					//*reinterpret_cast<float4*>(dstAddress) = *reinterpret_cast<const float4*>(&c[r][col]);
+
+					float4 val = make_float4(c[r][col], c[r][col + 1], c[r][col + 2], c[r][col + 3]);
+					*reinterpret_cast<float4*>(dstAddress) = val;
+					continue;
+				}
+			}
+			// Fall back to default scalar store
+#pragma unroll
+			for (int i = 0; i < 4; i++)
+			{
+				if (r < maxRow && col + i < maxCol)
+				{
+					dst[r * ldc + col + i] = c[r][col + i];
+				}
+			}
+		}
+	}
 }
 
 // Fig. 15.3: baseline block tile; input load and output store selectable.
