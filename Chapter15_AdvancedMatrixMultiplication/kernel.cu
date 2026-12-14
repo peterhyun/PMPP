@@ -248,9 +248,13 @@ __global__ void mm_tiled_kernel(const float* A, const float* B, float* C,
 	if (row < M && col < N) {
 		float* dst = &C[row * N + col];
 		if constexpr (VectorStore)
+		{
 			writeTileVector(dst, N, M - row, N - col, C_r);
+		}
 		else
+		{
 			writeTileScalar(dst, N, M - row, N - col, C_r);
+		}
 	}
 }
 
