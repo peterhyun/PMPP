@@ -53,7 +53,7 @@ __device__ __forceinline__ void loadTileScalar(
 template<int H, int W>
 __device__ __forceinline__ void loadTileVector(
 	const float* T, int lda, int maxRow, int maxCol, float* T_s, int ldas) {
-	static_assert(W % 4 == 0, "Vector chunks must fit the logical row");
+	static_assert(W % 4 == 0, "Vector chunks must fit the logical rowIter");
 	// TODO 1a: determine vector chunks per row and per tile.
 	// TODO 1b: assign chunks to threads and iterate over remaining chunks.
 	// TODO 1c: for fully valid aligned chunks, load one float4 from global.
@@ -264,14 +264,14 @@ __global__ void mm_tiled_kernel(const float* A, const float* B, float* C,
 constexpr int WARPS_Y = 2, WARPS_X = 4;
 constexpr int wM = bM / WARPS_Y, wN = bN / WARPS_X;
 constexpr int LANES_Y = 8, LANES_X = 4;
-constexpr int sM = 4, sN = 4;
-constexpr int qM = wM / 2, qN = wN / 2;
-static_assert(WARPS_Y* WARPS_X* WARP_SIZE == NUM_THREADS_PER_BLOCK, "Warp layout");
-static_assert(LANES_Y* LANES_X == WARP_SIZE, "Lane layout");
-static_assert(LANES_Y* sM == qM && LANES_X * sN == qN, "Quadrant layout");
+constexpr int sM = 4, sN = 4; // Dimension of each subtile (Each thread owns four separate 4x4 subtiles, one in each quadrant of its warp tile)
+constexpr int qM = wM / 2, qN = wN / 2; // Each quadrant dimension
+static_assert(WARPS_Y * WARPS_X * WARP_SIZE == NUM_THREADS_PER_BLOCK, "Warp layout");
+static_assert(LANES_Y * LANES_X == WARP_SIZE, "Lane layout");
+static_assert(LANES_Y * sM == qM && LANES_X * sN == qN, "Quadrant layout");
 
 struct ThreadTile {
-	int row[2]; // block-relative row base in top and bottom quadrants
+	int row[2]; // block-relative row base in top and bottom quadrants (The top left of the 4x4 subtile!!)
 	int col[2]; // block-relative col base in left and right quadrants
 };
 
@@ -279,10 +279,21 @@ __device__ __forceinline__ ThreadTile mapThreadToSubTiles() {
 	int warpId = threadIdx.x / WARP_SIZE;
 	int laneId = threadIdx.x % WARP_SIZE;
 	// TODO 3a: map warpId to (warpY,warpX), laneId to (laneY,laneX).
+	int warpX = warpId % WARPS_X;
+	int warpY = warpId / WARPS_X;
+
+	int laneX = laneId % LANES_X;
+	int laneY = laneId / LANES_X;
+
 	// TODO 3b: calculate the warp origin and the two row/col bases.
+	int blockLocalRow0 = warpY * wM + laneY * sM;
+	int blockLocalRow1 = blockLocalRow0 + qM;
+
+	int blockLocalCol0 = warpX * wN + laneX * sN;
+	int blockLocalCol1 = blockLocalCol0 + qN;
+
 	// Each combination of a row base and col base identifies one 4x4 tile.
-	(void)warpId; (void)laneId;
-	return { {0,0}, {0,0} }; // PLACEHOLDER — replace before enabling stores
+	return { {blockLocalRow0, blockLocalRow1}, {blockLocalCol0, blockLocalCol1} };
 }
 
 // Retain the 8-element logical A/B strips by concatenating two 4-element strips.
@@ -294,9 +305,33 @@ __device__ __forceinline__ void mmWarp(
 	for (int k = 0; k < bK; ++k) {
 		float a_r[2][sM], b_r[2][sN];
 		// TODO 3c: load two A strips from the two row bases into a_r.
+#pragma unroll
+		for (unsigned int rowIter = 0; rowIter < sM; rowIter++)
+		{
+			a_r[0][rowIter] = A_s[(t.row[0] + rowIter) * lda + k];
+			a_r[1][rowIter] = A_s[(t.row[1] + rowIter) * lda + k];
+		}
 		// TODO 3d: load two B strips from the two col bases into b_r.
+#pragma unroll
+		for (unsigned int colIter = 0; colIter < sN; colIter++)
+		{
+			b_r[0][colIter] = B_s[k * ldb + (t.col[0] + colIter)];
+			b_r[1][colIter] = B_s[k * ldb + (t.col[1] + colIter)];
+		}
 		// TODO 3e: use all four combinations of strips to update C_r.
 		// Unroll fixed-size loops so the arrays can be placed in registers.
+#pragma unroll
+		for (unsigned int rowIter = 0; rowIter < sM; rowIter++)
+		{
+#pragma unroll
+			for (unsigned int colIter = 0; colIter < sN; colIter++)
+			{
+				C_r[0][0][rowIter][colIter] += a_r[0][rowIter] * b_r[0][colIter];
+				C_r[0][1][rowIter][colIter] += a_r[0][rowIter] * b_r[1][colIter];
+				C_r[1][0][rowIter][colIter] += a_r[1][rowIter] * b_r[0][colIter];
+				C_r[1][1][rowIter][colIter] += a_r[1][rowIter] * b_r[1][colIter];
+			}
+		}
 	}
 }
 
@@ -306,8 +341,20 @@ __device__ __forceinline__ void writeWarpTile(
 	// TODO 3f: iterate over all four subtiles (unrolled).
 	// TODO 3g: compute global row/col origin; check origin is in bounds.
 	// TODO 3h: call writeTileVector for that 4x4 subtile and remaining extents.
-	// IMPORTANT: do not enable stores until mapThreadToSubTiles is correct;
-	// the placeholder mapping would create overlapping writes.
+#pragma unroll
+	for (int i = 0; i < 2; i++)
+	{
+#pragma unroll
+		for (int j = 0; j < 2; j++)
+		{
+			int globalRow = bRow + t.row[i];
+			int globalCol = bCol + t.col[j];
+			if (globalRow < M && globalCol < N)
+			{
+				writeTileVector(C + globalRow * N + globalCol, N, M - globalRow, N - globalCol, C_r[i][j]);
+			}
+		}
+	}
 }
 
 __global__ void mm_warp_kernel(const float* A, const float* B, float* C,
