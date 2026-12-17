@@ -367,14 +367,15 @@ __global__ void mm_warp_kernel(const float* A, const float* B, float* C,
 #pragma unroll
 		for (int qx = 0; qx < 2; ++qx) clear(C_r[qy][qx]);
 	}
-	__shared__ __align__(16) float A_s[bM][bK];
+	constexpr int lda_s = bK + 4; // The padded version!!! When I profiled A_s had a lot of shared memory bank conflict
+	__shared__ __align__(16) float A_s[bM][lda_s];
 	__shared__ __align__(16) float B_s[bK][bN];
 	for (int tile = 0; tile < (K + bK - 1) / bK; ++tile) {
 		int k0 = tile * bK;
-		loadTileVector<bM, bK>(&A[bRow * K + k0], K, M - bRow, K - k0, &A_s[0][0], bK);
+		loadTileVector<bM, bK>(&A[bRow * K + k0], K, M - bRow, K - k0, &A_s[0][0], lda_s);
 		loadTileVector<bK, bN>(&B[k0 * N + bCol], N, K - k0, N - bCol, &B_s[0][0], bN);
 		__syncthreads();
-		mmWarp(&A_s[0][0], bK, &B_s[0][0], bN, t, C_r);
+		mmWarp(&A_s[0][0], lda_s, &B_s[0][0], bN, t, C_r);
 		__syncthreads();
 	}
 	writeWarpTile(C, M, N, bRow, bCol, t, C_r);
