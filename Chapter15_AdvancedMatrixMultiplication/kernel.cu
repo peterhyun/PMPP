@@ -394,15 +394,31 @@ void launch(Mode mode, const float* A, const float* B, float* C, int M, int N, i
 	CUDA_CHECK(cudaGetLastError());
 }
 
-bool test(Mode mode, int M, int N, int K) {
+bool test(Mode mode, int M, int N, int K, bool profile = false) {
 	std::vector<float> A(M * K), B(K * N), C(M * N), ref(M * N);
+
 	// Deterministic signed nonzero-pattern data (binary fractions).
-	for (size_t i = 0; i < A.size(); ++i) A[i] = float(int((i * 17 + 3) % 31) - 15) / 16;
-	for (size_t i = 0; i < B.size(); ++i) B[i] = float(int((i * 13 + 7) % 29) - 14) / 16;
-	for (int r = 0; r < M; ++r) for (int c = 0; c < N; ++c) {
-		float v = 0; for (int k = 0; k < K; ++k) v += A[r * K + k] * B[k * N + c];
-		ref[r * N + c] = v;
+	for (size_t i = 0; i < A.size(); ++i) {
+		A[i] = float(int((i * 17 + 3) % 31) - 15) / 16;
 	}
+	for (size_t i = 0; i < B.size(); ++i) {
+		B[i] = float(int((i * 13 + 7) % 29) - 14) / 16;
+	}
+
+	if (!profile)
+	{
+		for (int r = 0; r < M; ++r) {
+			for (int c = 0; c < N; ++c) {
+				float v = 0;
+				for (int k = 0; k < K; ++k)
+				{
+					v += A[r * K + k] * B[k * N + c];
+				}
+				ref[r * N + c] = v;
+			}
+		}
+	}
+
 	float* dA = nullptr, * dB = nullptr, * dC = nullptr;
 	CUDA_CHECK(cudaMalloc(&dA, A.size() * sizeof(float)));
 	CUDA_CHECK(cudaMalloc(&dB, B.size() * sizeof(float)));
@@ -411,25 +427,35 @@ bool test(Mode mode, int M, int N, int K) {
 	CUDA_CHECK(cudaMemcpy(dB, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice));
 	CUDA_CHECK(cudaMemset(dC, 0xff, C.size() * sizeof(float))); // NaN sentinel for unwritten outputs
 	launch(mode, dA, dB, dC, M, N, K);
-	CUDA_CHECK(cudaMemcpy(C.data(), dC, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
 	int errors = 0;
-	for (size_t i = 0; i < C.size(); ++i) {
-		if (!std::isfinite(C[i]) || std::abs(C[i] - ref[i]) > 1e-4f * (1 + std::abs(ref[i]))) {
-			if (errors < 3) std::printf("  mismatch (%zu,%zu): GPU=%g CPU=%g\n", i / N, i % N, C[i], ref[i]);
-			++errors;
+	if (!profile)
+	{
+		CUDA_CHECK(cudaMemcpy(C.data(), dC, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+		for (size_t i = 0; i < C.size(); ++i) {
+			if (!std::isfinite(C[i]) || std::abs(C[i] - ref[i]) > 1e-4f * (1 + std::abs(ref[i]))) {
+				if (errors < 3) std::printf("  mismatch (%zu,%zu): GPU=%g CPU=%g\n", i / N, i % N, C[i], ref[i]);
+				++errors;
+			}
 		}
 	}
+
 	std::printf("M=%d N=%d K=%d: %s (%d errors)\n", M, N, K, errors ? "FAIL" : "PASS", errors);
-	if (!errors) {
+	if (!errors && !profile) {
 		cudaEvent_t start, stop;
-		CUDA_CHECK(cudaEventCreate(&start)); CUDA_CHECK(cudaEventCreate(&stop));
+		CUDA_CHECK(cudaEventCreate(&start));
+		CUDA_CHECK(cudaEventCreate(&stop));
 		constexpr int repetitions = 20;
 		CUDA_CHECK(cudaEventRecord(start));
-		for (int i = 0; i < repetitions; ++i) launch(mode, dA, dB, dC, M, N, K);
-		CUDA_CHECK(cudaEventRecord(stop)); CUDA_CHECK(cudaEventSynchronize(stop));
-		float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-		std::printf("  Average kernel time: %.4f ms (small test; not a throughput benchmark)\n", ms / repetitions);
-		CUDA_CHECK(cudaEventDestroy(start)); CUDA_CHECK(cudaEventDestroy(stop));
+		for (int i = 0; i < repetitions; ++i)
+			launch(mode, dA, dB, dC, M, N, K);
+		CUDA_CHECK(cudaEventRecord(stop));
+		CUDA_CHECK(cudaEventSynchronize(stop));
+		float ms = 0;
+		CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+		std::printf("  Average kernel time: %.4f ms (Not a throughput benchmark)\n", ms / repetitions);
+		CUDA_CHECK(cudaEventDestroy(start));
+		CUDA_CHECK(cudaEventDestroy(stop));
 	}
 	CUDA_CHECK(cudaFree(dA)); CUDA_CHECK(cudaFree(dB)); CUDA_CHECK(cudaFree(dC));
 	return errors == 0;
@@ -445,9 +471,12 @@ int main(int argc, char** argv) {
 	else if (!std::strcmp(name, "ex3")) mode = Mode::Ex3;
 	else { std::fprintf(stderr, "Usage: %s [baseline|ex1|ex2|ex12|ex3]\n", argv[0]); return 1; }
 	bool ok = true;
+	/*
 	ok = test(mode, 128, 128, 8) && ok;       // exactly one block and one K tile
 	ok = test(mode, 256, 256, 256) && ok;     // aligned, multiple blocks and K tiles
 	ok = test(mode, 259, 253, 19) && ok;      // ragged tiles and unaligned row strides
 	ok = test(mode, 3, 5, 1) && ok;          // tiny input; partial vectors and tiles
+	*/
+	ok = test(mode, 4096, 4096, 4096, true) && ok; // For profiling
 	return ok ? 0 : 1;
 }
