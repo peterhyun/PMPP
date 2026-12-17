@@ -427,6 +427,7 @@ bool test(Mode mode, int M, int N, int K, bool profile = false) {
 	CUDA_CHECK(cudaMemcpy(dB, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice));
 	CUDA_CHECK(cudaMemset(dC, 0xff, C.size() * sizeof(float))); // NaN sentinel for unwritten outputs
 	launch(mode, dA, dB, dC, M, N, K);
+	CUDA_CHECK(cudaDeviceSynchronize());
 
 	int errors = 0;
 	if (!profile)
@@ -440,22 +441,25 @@ bool test(Mode mode, int M, int N, int K, bool profile = false) {
 		}
 	}
 
-	std::printf("M=%d N=%d K=%d: %s (%d errors)\n", M, N, K, errors ? "FAIL" : "PASS", errors);
-	if (!errors && !profile) {
-		cudaEvent_t start, stop;
-		CUDA_CHECK(cudaEventCreate(&start));
-		CUDA_CHECK(cudaEventCreate(&stop));
-		constexpr int repetitions = 20;
-		CUDA_CHECK(cudaEventRecord(start));
-		for (int i = 0; i < repetitions; ++i)
-			launch(mode, dA, dB, dC, M, N, K);
-		CUDA_CHECK(cudaEventRecord(stop));
-		CUDA_CHECK(cudaEventSynchronize(stop));
-		float ms = 0;
-		CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-		std::printf("  Average kernel time: %.4f ms (Not a throughput benchmark)\n", ms / repetitions);
-		CUDA_CHECK(cudaEventDestroy(start));
-		CUDA_CHECK(cudaEventDestroy(stop));
+	if (!profile)
+	{
+		std::printf("M=%d N=%d K=%d: %s (%d errors)\n", M, N, K, errors ? "FAIL" : "PASS", errors);
+		if (!errors) {
+			cudaEvent_t start, stop;
+			CUDA_CHECK(cudaEventCreate(&start));
+			CUDA_CHECK(cudaEventCreate(&stop));
+			constexpr int repetitions = 20;
+			CUDA_CHECK(cudaEventRecord(start));
+			for (int i = 0; i < repetitions; ++i)
+				launch(mode, dA, dB, dC, M, N, K);
+			CUDA_CHECK(cudaEventRecord(stop));
+			CUDA_CHECK(cudaEventSynchronize(stop));
+			float ms = 0;
+			CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+			std::printf("  Average kernel time: %.4f ms (Not a throughput benchmark)\n", ms / repetitions);
+			CUDA_CHECK(cudaEventDestroy(start));
+			CUDA_CHECK(cudaEventDestroy(stop));
+		}
 	}
 	CUDA_CHECK(cudaFree(dA)); CUDA_CHECK(cudaFree(dB)); CUDA_CHECK(cudaFree(dC));
 	return errors == 0;
